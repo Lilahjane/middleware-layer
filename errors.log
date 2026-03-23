@@ -1,0 +1,7 @@
+2026-03-22 13:24:42,891 - recipe_errors - ERROR - empty_ingredients: Recipe has no ingredients | URL: https://aberlehome.com/tahini-quinoa-bowl/
+2026-03-22 13:27:05,876 - recipe_errors - ERROR - empty_ingredients: Recipe has no ingredients | URL: https://www.allrecipes.com/recipe/24059/classic-mashed-potatoes/
+2026-03-22 13:32:07,026 - recipe_errors - ERROR - empty_ingredients: Recipe has no ingredients | URL: https://www.foodandwine.com/ham-and-cheese-croissant-casserole-11705092
+2026-03-22 13:32:53,801 - recipe_errors - ERROR - scraper_error: Scraper error: recipe-scrapers exception: Website (The website 'abeautifulmess.com' isn't currently supported by recipe-scrapers!
+---
+If you have time to help us out, please report this as a feature 
+request on our bugtracker.) not supported. | URL: https://abeautifulmess.com/fajitas/

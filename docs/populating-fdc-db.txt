@@ -1,0 +1,303 @@
+# Ingredient Normalization System Design
+
+## 1. SQL Schema (6 tables)
+
+sql
+-- Canonical base ingredients (garlic, tomato, butter)
+CREATE TABLE ingredients (
+    ingredient_id     TEXT PRIMARY KEY,          -- 'ing_tomato_001'
+    canonical_name    TEXT NOT NULL,             -- 'Tomato'
+    category          TEXT NOT NULL,             -- 'Produce'
+    base_unit         TEXT NOT NULL,             -- canonical unit for aggregation: 'g'
+    density_g_per_ml  REAL,                      -- for volume↔weight conversion
+    pieces_per_kg     REAL,                      -- for count↔weight conversion
+    notes             TEXT
+);
+
+-- Variant mappings: "roma tomato", "cherry tomato", "canned tomatoes" → ing_tomato_001
+CREATE TABLE ingredient_variants (
+    variant_id        TEXT PRIMARY KEY,          -- 'var_roma_tomato_001'
+    ingredient_id     TEXT NOT NULL REFERENCES ingredients(ingredient_id),
+    variant_name      TEXT NOT NULL UNIQUE,      -- normalized lowercase alias
+    conversion_to_base_g REAL,                  -- grams per 1 unit of THIS variant
+    unit_hint         TEXT,                      -- 'count', 'ml', 'g' — what "1 unit" means
+    source            TEXT,                      -- 'manual', 'fdc_verified', 'correction'
+    confidence        TEXT CHECK(confidence IN ('high','medium','low')),
+    rejection_note    TEXT                       -- why a bad FDC mapping was rejected
+);
+
+-- Recipes (minimal, stores raw scraped blob)
+CREATE TABLE recipes (
+    recipe_id         TEXT PRIMARY KEY,
+    title             TEXT NOT NULL,
+    yield_servings    REAL NOT NULL DEFAULT 1,
+    source_url        TEXT,
+    scraped_at        TIMESTAMPTZ DEFAULT now()
+);
+
+-- Per-recipe ingredient lines (preserve raw data always)
+CREATE TABLE recipe_ingredients (
+    id                SERIAL PRIMARY KEY,
+    recipe_id         TEXT NOT NULL REFERENCES recipes(recipe_id),
+    ingredient_id     TEXT REFERENCES ingredients(ingredient_id),  -- NULL = unresolved
+    variant_id        TEXT REFERENCES ingredient_variants(variant_id),
+    display_text      TEXT NOT NULL,             -- "2 roma tomatoes, diced"
+    quantity          REAL,                      -- 2.0
+    unit              TEXT,                      -- 'count', 'cup', 'g', 'ml'
+    quantity_g        REAL,                      -- normalized to grams (NULL if unresolved)
+    preparation       TEXT,                      -- 'diced', 'minced'
+    resolution_source TEXT,                      -- 'manual', 'variant_match', 'unresolved'
+    sort_order        INTEGER DEFAULT 0
+);
+
+-- Grocery lists (user-created aggregations across recipes)
+CREATE TABLE grocery_lists (
+    list_id           TEXT PRIMARY KEY,
+    created_at        TIMESTAMPTZ DEFAULT now(),
+    label             TEXT
+);
+
+CREATE TABLE grocery_list_items (
+    id                SERIAL PRIMARY KEY,
+    list_id           TEXT NOT NULL REFERENCES grocery_lists(list_id),
+    ingredient_id     TEXT NOT NULL REFERENCES ingredients(ingredient_id),
+    total_g           REAL,                      -- sum of all quantity_g
+    display_qty       TEXT,                      -- "~800g" or "3 cans + 2 fresh"
+    recipe_count      INTEGER,
+    source_recipe_ids TEXT[],                    -- for traceability
+    aggregation_note  TEXT                       -- "mixed units — verify"
+);
+
+
+**Tradeoff:** No separate unit conversion table. Conversion math is done in the pipeline using `density_g_per_ml` and `pieces_per_kg` directly. This keeps the schema flat and auditable without a combinatorial unit matrix.
+
+---
+
+## 2. Canonical Ingredient Model
+
+The core insight: **base ingredient + variant table, not a deep hierarchy.**
+
+
+ingredients (base)
+    ing_tomato_001  →  "Tomato"  →  base_unit: g
+
+ingredient_variants (aliases + conversions)
+    "tomato"              →  ing_tomato_001  →  1 count = 123g
+    "roma tomato"         →  ing_tomato_001  →  1 count = 62g
+    "cherry tomato"       →  ing_tomato_001  →  1 count = 17g
+    "canned tomatoes"     →  ing_tomato_001  →  1 can   = 400g  (unit_hint: 'can')
+    "tomato paste"        →  ing_tomato_003  →  (separate base — different food)
+    "sun-dried tomato"    →  ing_tomato_004  →  (separate base — different density/use)
+
+
+**Variant vs. new base ingredient decision rule:**
+
+| Scenario | Decision |
+|---|---|
+| Same food, different size/form (roma vs cherry) | Same base, different variant |
+| Meaningfully different nutrition or cooking role (fresh vs paste) | New base ingredient |
+| Prepared/processed form changes aggregation semantics (dried) | New base ingredient |
+
+This keeps the ingredient table small (~300–500 rows for common cooking) and makes the variant table the expansion point — it's append-only and never breaks existing mappings.
+
+---
+
+## 3. Mapping Approach: Why Not FDC-First
+
+**Observed failure modes with FDC:**
+- `jamón serrano` → FDC 169395 ("Peppers, serrano, raw") — wrong category entirely
+- `vino seco` → FDC 746765 ("Cheese, dry white, queso seco") — substring match, wrong food
+- `nutmeg ground` → FDC 172335 ("Oil, nutmeg butter") — wrong form
+
+**Root cause:** FDC uses substring/token matching that ignores food category semantics. Confidence scores are unreliable (1.0 confidence on wrong matches exists in your data).
+
+**Proposed approach: Alias-first, FDC as optional enrichment only**
+
+
+Resolution priority (deterministic, in order):
+1. corrections override      → exact pattern match in corrections table
+2. variant_name match        → lowercase normalized alias in ingredient_variants
+3. FDC lookup (gated)        → ONLY accepted if:
+                                 a. confidence ≥ 0.85 AND
+                                 b. passes semantic category check AND
+                                 c. FDC fdcId maps to a known variant_id
+4. unresolved                → ingredient_id = NULL, logged for triage
+
+
+FDC's value is in its weight/density data and as a secondary verification signal — not as the primary identity lookup. Using it as identity created the mapping failures you observed. The alias table is your source of truth; FDC is a reference.
+
+**Why not ML/embeddings?** The failure modes are semantic (ham ≠ pepper), not fuzzy string issues. Deterministic category guards catch these reliably with zero model maintenance cost. ML adds unpredictable failure modes on edge cases — exactly what you're already fighting.
+
+---
+
+## 4. Pipeline: Raw → Normalized → Query-Ready
+
+
+RAW TEXT ("2 roma tomatoes, diced")
+        │
+        ▼
+[1. PARSE]
+   ingredient_parser NLP
+   → quantity: 2.0, unit: "count", name: "roma tomato", prep: "diced"
+        │
+        ▼
+[2. RESOLVE]
+   normalize name → lowercase, strip prep words
+   → lookup "roma tomato" in ingredient_variants.variant_name
+   → found: variant_id=var_roma_tomato, ingredient_id=ing_tomato_001,
+            conversion_to_base_g=62, unit_hint="count"
+        │
+        ▼
+[3. CONVERT TO GRAMS]
+   unit="count", conversion_to_base_g=62
+   → quantity_g = 2 × 62 = 124g
+   
+   (if unit="cup" and density known):
+   → quantity_g = quantity × 236.6ml × density_g_per_ml
+   
+   (if unit="can"):
+   → quantity_g = quantity × conversion_to_base_g  (e.g. 400g per can)
+        │
+        ▼
+[4. WRITE TO recipe_ingredients]
+   ingredient_id=ing_tomato_001
+   variant_id=var_roma_tomato
+   quantity=2.0, unit="count", quantity_g=124
+   resolution_source="variant_match"
+        │
+        ▼
+[5. GROCERY AGGREGATION — at query time]
+   GROUP BY ingredient_id
+   SUM(quantity_g) across selected recipes
+   → display logic (see section 6 example)
+
+
+**Unresolved path:** If step 2 finds no variant match, `ingredient_id = NULL`, `quantity_g = NULL`, row is written with `resolution_source = 'unresolved'`. A daily audit query surfaces these for triage.
+
+---
+
+## 5. Validation System
+
+Three layers, each catchable at a different stage:
+
+**Layer 1 — Semantic category guard (at parse time)**
+
+python
+INCOMPATIBLE = {
+    'wine':  {'Dairy', 'Vegetables', 'Fats'},
+    'ham':   {'Vegetables', 'Spices', 'Fruits'},
+    'flour': {'Dairy', 'Meat', 'Vegetables'},
+    'egg':   {'Vegetables', 'Beverages', 'Fats'},
+}
+# If parsed name contains key AND fdc_category in incompatible set → reject FDC match
+
+
+**Layer 2 — Range validation (at conversion time)**
+
+python
+PLAUSIBLE_RANGES_G = {
+    'ing_tomato_001': (5, 5000),      # 5g–5kg sane for any recipe
+    'ing_butter_001': (1, 2000),
+    'ing_salt_001':   (0.1, 100),
+}
+# quantity_g outside range → flag as suspicious, don't silently accept
+
+
+**Layer 3 — Audit query (daily/on-demand)**
+
+sql
+-- Catch unresolved ingredients by frequency
+SELECT display_text, COUNT(*) as occurrences
+FROM recipe_ingredients
+WHERE ingredient_id IS NULL
+GROUP BY display_text
+ORDER BY occurrences DESC;
+
+-- Catch suspicious conversions
+SELECT ri.display_text, ri.quantity_g, i.canonical_name
+FROM recipe_ingredients ri
+JOIN ingredients i ON ri.ingredient_id = i.ingredient_id
+WHERE ri.quantity_g > 5000 OR (ri.quantity_g < 0.1 AND ri.quantity_g IS NOT NULL);
+
+-- Catch mixed-unit aggregations that may be wrong
+SELECT gli.ingredient_id, gli.aggregation_note
+FROM grocery_list_items gli
+WHERE gli.aggregation_note IS NOT NULL;
+
+
+Every rejected FDC mapping writes a row to `ingredient_variants` with `source='correction'` and `rejection_note` populated. This means the rejection is auditable and prevents future re-mapping of the same bad pair.
+
+---
+
+## 6. Example: "2 roma tomatoes" + "1 can tomatoes" → Grocery Output
+
+**Recipe A:** "2 roma tomatoes, diced"
+**Recipe B:** "1 can whole tomatoes (28oz)"
+
+**Parse + resolve:**
+
+| Field | Recipe A | Recipe B |
+|---|---|---|
+| parsed name | "roma tomato" | "canned tomatoes" |
+| variant match | `var_roma_tomato` | `var_canned_tomato` |
+| ingredient_id | `ing_tomato_001` | `ing_tomato_001` |
+| quantity | 2.0 | 1.0 |
+| unit | count | can |
+| conversion_to_base_g | 62 | 794 (28oz) |
+| **quantity_g** | **124g** | **794g** |
+
+**Aggregation query:**
+
+sql
+SELECT
+    i.canonical_name,
+    i.category,
+    SUM(ri.quantity_g)                          AS total_g,
+    ARRAY_AGG(DISTINCT ri.display_text)         AS source_lines,
+    ARRAY_AGG(DISTINCT ri.recipe_id)            AS from_recipes,
+    CASE
+        WHEN COUNT(DISTINCT ri.unit) > 1
+        THEN 'mixed units — verify'
+        ELSE NULL
+    END AS aggregation_note
+FROM recipe_ingredients ri
+JOIN ingredients i ON ri.ingredient_id = i.ingredient_id
+WHERE ri.recipe_id = ANY('{recipe_a, recipe_b}')
+  AND ri.ingredient_id IS NOT NULL
+GROUP BY i.ingredient_id, i.canonical_name, i.category
+ORDER BY i.category, i.canonical_name;
+
+
+**Output row:**
+
+
+canonical_name:  Tomato
+category:        Produce
+total_g:         918g
+source_lines:    ["2 roma tomatoes, diced", "1 can whole tomatoes (28oz)"]
+from_recipes:    [recipe_a, recipe_b]
+aggregation_note: mixed units — verify
+
+
+**Display logic** (app layer, not SQL):
+
+
+Tomatoes — ~918g total
+  · Recipe A: 2 roma tomatoes (≈124g)
+  · Recipe B: 1 can whole tomatoes (≈794g)
+  ⚠ Mixed unit types — confirm quantities before shopping
+
+
+The warning surfaces because the variants used different `unit_hint` values (`count` vs `can`). This is correct behavior — the math is right, but the user should verify the combination makes sense for their recipe context.
+
+---
+
+## Key Tradeoffs Called Out
+
+**Grams as universal base unit** — loses the semantics of "2 cans" in the output. Mitigated by storing `display_text` and `source_lines` always. The grocery display reconstructs human-readable output from the raw data.
+
+**No ML** — means new ingredient aliases require manual addition to `ingredient_variants`. The upside is zero silent failures; every unresolved ingredient surfaces in the audit query. Given the FDC failure rate you've already observed, predictability beats recall here.
+
+**Flat variant table over taxonomy** — "roma tomato" and "cherry tomato" both map to `ing_tomato_001` directly rather than through a tomato sub-hierarchy. This means you can't query "how many tomato variants exist" without a self-join, but it makes the resolution path a single lookup with no recursion.
+
+**No separate unit conversion table** — conversion is embedded in `conversion_to_base_g` per variant. Adding a new unit (e.g., "punnet of cherry tomatoes") requires a new variant row, not a new conversion rule. This is intentionally verbose but avoids a combinatorial unit matrix that would be hard to debug.
